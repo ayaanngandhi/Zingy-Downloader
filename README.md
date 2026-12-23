@@ -67,20 +67,49 @@ python3 -m venv venv && ./venv/bin/pip install -r requirements.txt
 | --- | --- |
 | `GET /` | The page |
 | `POST /api/formats` | Inspect a URL, return the formats worth offering |
-| `POST /api/download` | Start a download, return an id |
-| `GET /api/progress/<id>` | Poll progress while it runs |
-| `GET /api/file/<id>` | Collect the finished file |
-| `GET /api/stats` | Counters |
+| `POST /api/download` | Start a download (stateless stream/direct on serverless, async id locally) |
+| `GET /api/stream` | Stateless signed stream endpoint for serverless deployments |
+| `GET /api/progress/<id>` | Poll progress while it runs (local server mode) |
+| `GET /api/file/<id>` | Collect the finished file (local server mode) |
+| `GET /api/health` | Health check, runtime mode, and active `yt-dlp` version |
+| `POST /api/ytdlp/check` | Explicitly check and update `yt-dlp` to the latest PyPI release |
+| `GET /api/stats` | Counters and engine metadata |
 | `GET /terms`, `/privacy` | The boring bits |
 
-**Downloads stream to the browser and are never stored.** The file is written to a
-temp path, streamed to the client, then deleted; a download nobody collects is swept
-after a timeout so a burst of requests cannot fill the disk. `webapp/visit_logs.json`
-does record each request (IP, user agent, path) — that is a visitor log, not a library
-of what anyone downloaded.
+**Automatic `yt-dlp` updates.** Before downloading, both the Android app and the web
+app backend check PyPI for the latest `yt-dlp` release. If a newer version is available,
+the pure-Python wheel is downloaded, SHA256-verified, extracted atomically into a
+writable overlay directory (persistent app storage on Android, `/tmp` on serverless),
+and hot-reloaded in-process without needing `pip` or a redeploy. Set
+`ZINGY_SKIP_YTDLP_UPDATE=1` to disable runtime checks.
 
-Configuration is environment, not code: `PORT` (default 4321) and `YTDLP_COOKIES`
-(point it at a cookies file when a site demands a login).
+**Downloads stream to the browser and are never stored.** On serverless deployments
+(Vercel), downloads are completely stateless: `/api/download` resolves the format and
+returns either a signed `/api/stream` URL (streaming straight from upstream with zero
+disk usage) or a direct CDN URL for files above Vercel's 4.5 MB Python function payload
+limit. Locally, the Flask server also supports temp-file async downloads swept after a
+timeout.
+
+Configuration is environment, not code: `PORT` (default 4321), `YTDLP_COOKIES` (path to
+a Netscape cookies file), `YTDLP_COOKIES_B64` (base64-encoded cookies file, ideal for
+Vercel environment variables), and `ZINGY_TOKEN_SECRET` (HMAC signing secret for
+stateless `/api/stream` tokens).
+
+### Deploying the web app to Vercel (Serverless)
+
+The repository root includes `vercel.json`, `api/index.py`, and `requirements.txt`,
+with `.vercelignore` excluding the Android project:
+
+```bash
+vercel deploy
+```
+
+Or connect the GitHub repository directly in the Vercel dashboard (Framework Preset:
+Other, Root Directory: `.`). Optional environment variables:
+
+- `ZINGY_TOKEN_SECRET` — random secret for signing `/api/stream` tokens
+- `YTDLP_COOKIES_B64` — base64-encoded `cookies.txt` if sites require login
+- `ZINGY_SKIP_YTDLP_UPDATE` — set to `1` to skip the pre-download PyPI version check
 
 > Extractor workarounds are load-bearing. YouTube needs
 > `extractor_args={"youtube": {"player_client": ["android", "web"]}}` and Instagram

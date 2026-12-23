@@ -186,32 +186,46 @@ class DownloaderViewModel(application: Application) : AndroidViewModel(applicati
             it.copy(
                 isLoading = true,
                 progress = 0,
-                status = "Starting download...",
+                status = "Checking yt-dlp & starting download...",
                 error = null,
                 successMessage = null
             )
         }
 
         // Start foreground service to keep download running in background
-        DownloadService.start(getApplication(), "Downloading...")
+        DownloadService.start(getApplication(), "Checking yt-dlp & downloading...")
+
+        val ytdlpStorageDir = File(getApplication<Application>().filesDir, "ytdlp").absolutePath
 
         viewModelScope.launch {
             try {
-                addLog("Calling Python downloader...", "INFO")
+                addLog("Checking yt-dlp version and starting Python downloader...", "INFO")
 
                 val result = withContext(Dispatchers.IO) {
                     val py = Python.getInstance()
                     val module = py.getModule("downloader")
 
-                    // Call download_video function
+                    // Call download_video function (checks & updates yt-dlp before downloading)
                     val resultJson = module.callAttr(
                         "download_video",
                         url,
                         outputDir,
-                        null // Progress callback (simplified for now)
+                        null, // Progress callback (simplified for now)
+                        ytdlpStorageDir
                     ).toString()
 
                     JSONObject(resultJson)
+                }
+
+                if (result.has("yt_dlp_version")) {
+                    val ver = result.optString("yt_dlp_version", "")
+                    val updated = result.optBoolean("yt_dlp_updated", false)
+                    if (ver.isNotEmpty()) {
+                        addLog(
+                            if (updated) "yt-dlp updated to $ver" else "yt-dlp version: $ver",
+                            "INFO"
+                        )
+                    }
                 }
 
                 // Parse logs from Python

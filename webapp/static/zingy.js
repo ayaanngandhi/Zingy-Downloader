@@ -268,7 +268,7 @@
     var format = $("format-select").value;
     var btn = $("download-btn");
     btn.disabled = true;
-    btn.textContent = "Starting";
+    btn.textContent = "Checking";
     hideStatus();
 
     try {
@@ -281,19 +281,141 @@
 
       if (!data.success) {
         showStatus(data.error || "The download could not be started.", "error");
-        btn.disabled = false;
-        btn.textContent = "Download";
+        resetDownloadUI();
         return;
       }
+
+      if (data.mode === "stream" && data.stream_url) {
+        setLeader(true);
+        btn.textContent = "Downloading";
+        showStatus("Streaming transfer in progress.", "success");
+        await streamToDisk(data);
+        return;
+      }
+
+      if (data.mode === "direct" && data.direct_url) {
+        setLeader(true);
+        setProgress(100);
+        $("progress-state").textContent = "direct";
+        triggerDirectDownload(data.direct_url, data.filename || "video.mp4");
+        resetDownloadUI();
+        showStatus("Direct transfer started. Check your browser downloads.", "success");
+        return;
+      }
+
       currentDownloadId = data.download_id;
       setLeader(true);
+      btn.textContent = "Downloading";
       showStatus("Transfer running. The counter tracks real progress.", "success");
       pollProgress();
     } catch (error) {
       showStatus("Could not reach the server: " + error.message, "error");
-      btn.disabled = false;
-      btn.textContent = "Download";
+      resetDownloadUI();
     }
+  }
+
+  async function streamToDisk(meta) {
+    try {
+      var resp = await fetch(meta.stream_url);
+      if (resp.status === 413 && meta.direct_url) {
+        setProgress(100);
+        $("progress-state").textContent = "direct";
+        triggerDirectDownload(meta.direct_url, meta.filename || "video.mp4");
+        resetDownloadUI();
+        showStatus("Switched to direct transfer for large file.", "success");
+        return;
+      }
+      if (!resp.ok) {
+        var errMsg = "Stream transfer failed (HTTP " + resp.status + ").";
+        try {
+          var errData = await resp.json();
+          if (errData && errData.error) errMsg = errData.error;
+        } catch (e) { /* ignore non-JSON */ }
+        if (meta.direct_url) {
+          triggerDirectDownload(meta.direct_url, meta.filename || "video.mp4");
+          resetDownloadUI();
+          showStatus("Fell back to direct transfer.", "success");
+          return;
+        }
+        showStatus(errMsg, "error");
+        resetDownloadUI();
+        return;
+      }
+
+      var total = Number(resp.headers.get("Content-Length")) || Number(meta.filesize) || 0;
+      if (!resp.body || !resp.body.getReader) {
+        var blobFallback = await resp.blob();
+        saveBlob(blobFallback, meta.filename || "video.mp4");
+        setProgress(100);
+        $("progress-state").textContent = "saved";
+        resetDownloadUI();
+        showStatus("Saved. Check your downloads.", "success");
+        return;
+      }
+
+      var reader = resp.body.getReader();
+      var chunks = [];
+      var received = 0;
+      var startedAt = Date.now();
+      $("progress-state").textContent = "downloading";
+
+      while (true) {
+        var step = await reader.read();
+        if (step.done) break;
+        chunks.push(step.value);
+        received += step.value.length;
+
+        var elapsedSec = Math.max(0.1, (Date.now() - startedAt) / 1000);
+        var bytesPerSec = received / elapsedSec;
+        $("progress-speed").textContent = (bytesPerSec / 1024 / 1024).toFixed(1) + " MB/s";
+
+        if (total > 0) {
+          var pct = Math.min(99, Math.round((received / total) * 100));
+          setProgress(pct);
+          var remainingSec = Math.max(0, Math.round((total - received) / Math.max(1, bytesPerSec)));
+          $("progress-eta").textContent = remainingSec + "s";
+        }
+      }
+
+      var blob = new Blob(chunks, { type: meta.mime_type || "application/octet-stream" });
+      saveBlob(blob, meta.filename || "video.mp4");
+      setProgress(100);
+      $("progress-eta").textContent = "0s";
+      $("progress-state").textContent = "saved";
+      resetDownloadUI();
+      showStatus("Saved. Check your downloads.", "success");
+    } catch (error) {
+      if (meta.direct_url) {
+        triggerDirectDownload(meta.direct_url, meta.filename || "video.mp4");
+        resetDownloadUI();
+        showStatus("Fell back to direct transfer.", "success");
+        return;
+      }
+      showStatus("Transfer interrupted: " + error.message, "error");
+      resetDownloadUI();
+    }
+  }
+
+  function saveBlob(blob, filename) {
+    var blobUrl = URL.createObjectURL(blob);
+    var a = document.createElement("a");
+    a.href = blobUrl;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(function () { URL.revokeObjectURL(blobUrl); }, 30000);
+  }
+
+  function triggerDirectDownload(directUrl, filename) {
+    var a = document.createElement("a");
+    a.href = directUrl;
+    a.download = filename || "";
+    a.target = "_blank";
+    a.rel = "noopener noreferrer";
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
   }
 
   async function pollProgress() {

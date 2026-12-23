@@ -1,17 +1,60 @@
 """
-Video Downloader - yt-dlp wrapper for Android
+Video Downloader - Robust yt-dlp wrapper for Android (Chaquopy).
+
+Before every download:
+- Checks PyPI for the latest yt-dlp release and atomically updates the local
+  pure-Python wheel overlay in app storage if outdated, hot-reloading yt_dlp.
+- Uses multi-strategy extractor workarounds (YouTube player_client, Instagram
+  skip dash) and progressive format fallbacks when ffmpeg is absent.
+- Downloads into an isolated staging folder and moves the final file into
+  output_dir so failed/partial downloads never pollute the user's gallery.
 """
 
-import os
+import importlib
 import json
-import traceback
+import os
+import re
 import shutil
+import sys
+import tempfile
+import time
+import traceback
 from datetime import datetime
-import yt_dlp
+from urllib.parse import urlparse
+
+from ytdlp_updater import activate_existing_overlay, ensure_latest_ytdlp, get_installed_version
+
+activate_existing_overlay()
+
+MEDIA_EXTENSIONS = (".mp4", ".mkv", ".webm", ".m4a", ".mp3", ".opus", ".ogg", ".mov", ".flv", ".wav")
+
+PLATFORM_DOMAINS = (
+    (("instagram.com", "instagr.am"), "instagram"),
+    (("youtube.com", "youtu.be", "music.youtube.com"), "youtube"),
+    (("tiktok.com", "vm.tiktok.com", "vt.tiktok.com"), "tiktok"),
+    (("twitter.com", "x.com", "t.co"), "twitter"),
+    (("facebook.com", "fb.com", "fb.watch"), "facebook"),
+    (("reddit.com", "redd.it"), "reddit"),
+    (("twitch.tv", "clips.twitch.tv"), "twitch"),
+    (("vimeo.com",), "vimeo"),
+    (("soundcloud.com", "on.soundcloud.com"), "soundcloud"),
+    (("spotify.com",), "spotify"),
+    (("bilibili.com", "b23.tv"), "bilibili"),
+    (("dailymotion.com", "dai.ly"), "dailymotion"),
+    (("pinterest.com", "pin.it"), "pinterest"),
+    (("snapchat.com",), "snapchat"),
+    (("threads.net", "threads.com"), "threads"),
+)
+
+
+def _get_yt_dlp():
+    """Return the active (possibly hot-reloaded) yt_dlp module."""
+    return sys.modules.get("yt_dlp") or importlib.import_module("yt_dlp")
 
 
 class Logger:
-    """Collects log messages with timestamps"""
+    """Collects log messages with timestamps."""
+
     def __init__(self):
         self.logs = []
 
@@ -35,7 +78,8 @@ class Logger:
 
 
 class DownloadProgress:
-    """Tracks download progress"""
+    """Tracks download progress from yt-dlp hooks."""
+
     def __init__(self, logger, callback=None):
         self.callback = callback
         self.progress = 0
@@ -48,359 +92,357 @@ class DownloadProgress:
 
     def hook(self, d):
         self.hook_call_count += 1
-        status = d.get('status', 'unknown')
+        status = d.get("status", "unknown")
 
-        self.logger.log(f"Hook #{self.hook_call_count}: status={status}")
-
-        # Log all keys in the dict for debugging
-        if self.hook_call_count == 1:
-            self.logger.log(f"Hook dict keys: {list(d.keys())}")
-
-        if status == 'downloading':
+        if status == "downloading":
             self.status = "downloading"
-            total = d.get('total_bytes') or d.get('total_bytes_estimate', 0)
-            downloaded = d.get('downloaded_bytes', 0)
-            speed = d.get('speed', 0)
-            eta = d.get('eta', 0)
-
-            self.logger.log(f"Downloading: {downloaded}/{total} bytes, speed={speed}, eta={eta}")
-
+            total = d.get("total_bytes") or d.get("total_bytes_estimate", 0)
+            downloaded = d.get("downloaded_bytes", 0)
             if total > 0:
                 self.progress = int((downloaded / total) * 100)
-                self.logger.log(f"Progress: {self.progress}%")
-
-            # Log filename being downloaded
-            if 'filename' in d:
-                self.logger.log(f"Downloading to: {d['filename']}")
-            if 'tmpfilename' in d:
-                self.logger.log(f"Temp file: {d['tmpfilename']}")
-
+            if self.hook_call_count == 1 or self.hook_call_count % 25 == 0:
+                self.logger.log(f"Downloading: {self.progress}% ({downloaded}/{total} bytes)")
             if self.callback:
-                self.callback(self.progress, self.status, "")
+                try:
+                    self.callback(self.progress, self.status, "")
+                except Exception:
+                    pass
 
-        elif status == 'finished':
+        elif status == "finished":
             self.status = "finished"
-            self.filename = d.get('filename', '')
-            self.actual_filename = d.get('filename', '')
+            self.filename = d.get("filename", "")
+            self.actual_filename = self.filename
             self.progress = 100
-
-            self.logger.log(f"=== DOWNLOAD FINISHED ===")
-            self.logger.log(f"Filename from hook: {self.actual_filename}")
-
-            # Log all info from finished hook
-            for key in ['filename', 'tmpfilename', 'total_bytes', 'elapsed']:
-                if key in d:
-                    self.logger.log(f"  {key}: {d[key]}")
-
-            # Check if file exists
-            if self.actual_filename:
-                exists = os.path.exists(self.actual_filename)
-                self.logger.log(f"File exists check: {exists}")
-                if exists:
-                    size = os.path.getsize(self.actual_filename)
-                    self.logger.log(f"File size: {size} bytes")
-
+            self.logger.log(f"Download finished: {self.actual_filename}")
             if self.callback:
-                self.callback(100, self.status, self.filename)
+                try:
+                    self.callback(100, self.status, self.filename)
+                except Exception:
+                    pass
 
-        elif status == 'error':
-            self.logger.error(f"Hook error: {d.get('error', 'Unknown')}")
+        elif status == "error":
+            self.status = "error"
+            self.error = str(d.get("error", "Unknown"))
+            self.logger.error(f"Hook error: {self.error}")
 
-        else:
-            self.logger.log(f"Unknown status: {status}, keys: {list(d.keys())}")
+
+def normalize_url(raw_url):
+    """Trim and normalize a user-supplied URL."""
+    url = (raw_url or "").strip()
+    if not url:
+        return ""
+    if "://" not in url and re.match(r"^[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}(/|$)", url):
+        url = "https://" + url
+    return url
 
 
 def detect_platform(url):
-    """Detect if URL is Instagram or YouTube"""
-    url_lower = url.lower()
-    if 'instagram.com' in url_lower or 'instagr.am' in url_lower:
-        return 'instagram'
-    elif 'youtube.com' in url_lower or 'youtu.be' in url_lower:
-        return 'youtube'
-    else:
-        return 'unknown'
+    """Detect known platform or return 'generic' for any valid HTTP(S) URL."""
+    norm = normalize_url(url)
+    if not norm:
+        return "unknown"
+    try:
+        parsed = urlparse(norm)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            return "unknown"
+        host = parsed.hostname.lower()
+    except Exception:
+        return "unknown"
+
+    url_lower = norm.lower()
+    for domains, name in PLATFORM_DOMAINS:
+        for domain in domains:
+            if host == domain or host.endswith("." + domain) or domain in url_lower:
+                return name
+    return "generic"
 
 
-def download_video(url, output_dir, progress_callback=None):
-    """
-    Download video from URL to specified directory
-    """
-    logger = Logger()
+def classify_error(exc):
+    """Return a clean user-facing error message for common yt-dlp failures."""
+    msg = re.sub(r"\x1b\[[0-9;]*m", "", str(exc or "")).strip()
+    low = msg.lower()
+    if "private video" in low or "video is private" in low:
+        return "This video is private and cannot be downloaded."
+    if "age-restricted" in low or "sign in to confirm your age" in low:
+        return "This video is age-restricted and requires sign-in."
+    if "geo" in low and ("blocked" in low or "not available in your country" in low):
+        return "This video is geo-restricted in your region."
+    if "video unavailable" in low:
+        return "This video is unavailable or has been removed."
+    if "http error 429" in low or "too many requests" in low:
+        return "Rate-limited by the platform. Please wait a moment and try again."
+    if "unsupported url" in low:
+        return "This URL is not supported by yt-dlp."
+    if "timed out" in low or "timeout" in low:
+        return "Connection timed out. Check your network and try again."
+    return msg or "Download failed."
+
+
+def _extractor_strategies(platform):
+    """Preserve load-bearing extractor workarounds with progressive fallbacks."""
+    if platform == "youtube":
+        return [
+            {"youtube": {"player_client": ["android", "web"]}},
+            {"youtube": {"player_client": ["tv_embedded", "web"]}},
+            {"youtube": {"player_client": ["ios", "web"]}},
+            {},
+        ]
+    if platform == "instagram":
+        return [
+            {"instagram": {"skip": ["dash"]}},
+            {},
+        ]
+    return [{}]
+
+
+def _format_candidates(platform, ffmpeg_available):
+    """Return ordered format selectors tailored to platform and ffmpeg presence."""
+    if platform == "youtube":
+        if ffmpeg_available:
+            return [
+                "best[ext=mp4][acodec!=none][vcodec!=none]/bestvideo[ext=mp4]+bestaudio[ext=m4a]/22/18/best[acodec!=none][vcodec!=none]/best",
+                "best[ext=mp4]/best",
+                "best",
+            ]
+        return [
+            "best[ext=mp4][acodec!=none][vcodec!=none]/22/18/best[acodec!=none][vcodec!=none]",
+            "best[ext=mp4]/best",
+            "best",
+        ]
+
+    if ffmpeg_available:
+        return [
+            "best[ext=mp4][acodec!=none][vcodec!=none]/bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
+            "best",
+        ]
+    return [
+        "best[ext=mp4][acodec!=none][vcodec!=none]/best[acodec!=none][vcodec!=none]/best[ext=mp4]",
+        "best",
+    ]
+
+
+def _resolve_downloaded_file(info, workdir, hook_filename=None):
+    """Find the real downloaded media file inside workdir."""
+    candidates = []
+    for entry in (info or {}).get("requested_downloads") or []:
+        fp = entry.get("filepath")
+        if fp:
+            candidates.append(fp)
+    if (info or {}).get("filepath"):
+        candidates.append(info["filepath"])
+    if hook_filename:
+        candidates.append(hook_filename)
 
     try:
-        logger.log(f"========== DOWNLOAD START ==========")
-        logger.log(f"URL: {url}")
-        logger.log(f"Target dir: {output_dir}")
-        logger.log(f"CWD: {os.getcwd()}")
-        logger.log(f"Script dir: {os.path.dirname(os.path.abspath(__file__))}")
+        for name in os.listdir(workdir):
+            full = os.path.join(workdir, name)
+            if os.path.isfile(full) and not name.endswith((".part", ".ytdl", ".temp")):
+                candidates.append(full)
+    except OSError:
+        pass
 
-        # Create output directory
+    existing = [p for p in candidates if p and os.path.isfile(p) and os.path.getsize(p) > 0]
+    if not existing:
+        return None
+    # Prefer recognized media extensions, then largest file
+    media = [p for p in existing if p.lower().endswith(MEDIA_EXTENSIONS)]
+    pool = media or existing
+    return max(pool, key=os.path.getsize)
+
+
+def _move_to_output_dir(src_path, abs_output_dir):
+    """Move completed file from staging dir into output_dir, avoiding overwrites."""
+    filename = os.path.basename(src_path)
+    dest = os.path.join(abs_output_dir, filename)
+    if os.path.exists(dest):
+        stem, ext = os.path.splitext(filename)
+        for i in range(1, 1000):
+            candidate = os.path.join(abs_output_dir, f"{stem}_{i}{ext}")
+            if not os.path.exists(candidate):
+                dest = candidate
+                break
+    shutil.move(src_path, dest)
+    return dest
+
+
+def ensure_ytdlp_updated(storage_dir=None):
+    """Callable from Kotlin to explicitly check/update yt-dlp and return JSON."""
+    logger = Logger()
+    info = ensure_latest_ytdlp(storage_dir=storage_dir, logger=logger)
+    info["logs"] = logger.get_logs()
+    return json.dumps(info)
+
+
+def download_video(url, output_dir, progress_callback=None, storage_dir=None):
+    """Download video from URL to output_dir after ensuring yt-dlp is latest."""
+    logger = Logger()
+    staging_dir = None
+
+    try:
+        norm_url = normalize_url(url)
+        logger.log("========== DOWNLOAD START ==========")
+        logger.log(f"URL: {norm_url}")
+        logger.log(f"Target dir: {output_dir}")
+
+        platform = detect_platform(norm_url)
+        if platform == "unknown":
+            return json.dumps({
+                "success": False,
+                "error": "Please enter a valid http:// or https:// URL.",
+                "logs": logger.get_logs(),
+            })
+
+        # Step 1: Ensure yt-dlp is the latest version before downloading
+        update_info = ensure_latest_ytdlp(storage_dir=storage_dir, logger=logger)
+        yt_dlp = _get_yt_dlp()
+        ytdlp_version = update_info.get("current_version") or get_installed_version()
+        logger.log(f"Active yt-dlp version: {ytdlp_version}")
+
+        # Step 2: Prepare output directory and verify write access
+        abs_output_dir = os.path.abspath(output_dir)
         try:
-            os.makedirs(output_dir, exist_ok=True)
-            logger.log(f"Directory created/exists: {output_dir}")
+            os.makedirs(abs_output_dir, exist_ok=True)
         except Exception as dir_err:
             logger.error(f"Cannot create dir: {dir_err}")
             return json.dumps({
-                'success': False,
-                'error': f"Cannot create directory: {dir_err}",
-                'logs': logger.get_logs()
+                "success": False,
+                "error": f"Cannot create directory: {dir_err}",
+                "yt_dlp_version": ytdlp_version,
+                "yt_dlp_updated": bool(update_info.get("updated")),
+                "logs": logger.get_logs(),
             })
 
-        # Test write
-        test_file = os.path.join(output_dir, '.test')
+        test_file = os.path.join(abs_output_dir, ".zingy_write_test")
         try:
-            with open(test_file, 'w') as f:
-                f.write('x')
+            with open(test_file, "w") as f:
+                f.write("ok")
             os.remove(test_file)
-            logger.log("Write test: PASSED")
         except Exception as e:
             logger.error(f"Write test FAILED: {e}")
             return json.dumps({
-                'success': False,
-                'error': f"Cannot write to directory: {e}",
-                'logs': logger.get_logs()
+                "success": False,
+                "error": f"Cannot write to directory: {e}",
+                "yt_dlp_version": ytdlp_version,
+                "yt_dlp_updated": bool(update_info.get("updated")),
+                "logs": logger.get_logs(),
             })
 
-        platform = detect_platform(url)
-        logger.log(f"Platform: {platform}")
+        # Isolated staging directory keeps partial downloads out of user gallery
+        staging_dir = os.path.join(abs_output_dir, f".zingy_tmp_{os.getpid()}_{int(time.time() * 1000)}")
+        os.makedirs(staging_dir, exist_ok=True)
+
+        cache_base = storage_dir or tempfile.gettempdir()
+        cache_dir = os.path.join(cache_base, "ytdlp_cache")
+        try:
+            os.makedirs(cache_dir, exist_ok=True)
+        except OSError:
+            cache_dir = False
+
+        ffmpeg_available = shutil.which("ffmpeg") is not None
+        logger.log(f"Platform: {platform}, ffmpeg: {ffmpeg_available}")
 
         progress = DownloadProgress(logger, progress_callback)
+        strategies = _extractor_strategies(platform)
+        formats = _format_candidates(platform, ffmpeg_available)
 
-        # Use absolute path
-        abs_output_dir = os.path.abspath(output_dir)
-        outtmpl = os.path.join(abs_output_dir, '%(title).80s.%(ext)s')
-        logger.log(f"Output template: {outtmpl}")
-
-        # yt-dlp options with verbose logging
-        ydl_opts = {
-            'format': 'best[ext=mp4]/best',
-            'outtmpl': outtmpl,
-            'progress_hooks': [progress.hook],
-            'quiet': False,
-            'verbose': True,  # Enable verbose mode
-            'no_warnings': False,
-            'noplaylist': True,
-            'merge_output_format': 'mp4',
-            'socket_timeout': 30,
-            'retries': 3,
-            'restrictfilenames': True,
-            'windowsfilenames': True,
-            'noprogress': False,  # Show progress
-            'consoletitle': False,
-            # Force download even if file exists
-            'overwrites': True,
-        }
-
-        if platform == 'instagram':
-            logger.log("Using Instagram config")
-            ydl_opts['extractor_args'] = {'instagram': {'skip': ['dash']}}
-        elif platform == 'youtube':
-            logger.log("Using YouTube config (robust format selection)")
-            # Robust format selection with many fallbacks for YouTube
-            # Priority: pre-merged mp4 with audio+video > specific format IDs > any working format
-            format_options = [
-                'best[ext=mp4][acodec!=none][vcodec!=none]',  # Best pre-merged mp4
-                'bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]',  # Merge if needed
-                '22',  # 720p mp4 (pre-merged)
-                '18',  # 360p mp4 (pre-merged)
-                '37',  # 1080p mp4 (if available)
-                'best[vcodec!=none][acodec!=none]',  # Any format with both streams
-                'best[ext=mp4]',  # Any mp4
-                'bestvideo+bestaudio/best',  # Merge best available
-                'best',  # Absolute fallback
-            ]
-            ydl_opts['format'] = '/'.join(format_options)
-            logger.log(f"Format string: {ydl_opts['format']}")
-            # Allow merging as fallback (in case ffmpeg is available)
-            ydl_opts['merge_output_format'] = 'mp4'
-            # Prefer formats that have both video and audio
-            ydl_opts['prefer_free_formats'] = False
-            # Additional YouTube-specific options for reliability
-            ydl_opts['extractor_args'] = {'youtube': {'player_client': ['android', 'web']}}
-
-        logger.log("Creating YoutubeDL instance...")
-        logger.log(f"yt-dlp version: {yt_dlp.version.__version__}")
-
-        # Try download with fallback format attempts
         info = None
+        actual_file = None
         last_error = None
 
-        # Fallback formats to try if primary fails
-        fallback_formats = [
-            ydl_opts.get('format'),  # Primary format string
-            'best[ext=mp4]',
-            'best[vcodec!=none]',
-            'best',
-        ]
+        for strat_idx, extractor_args in enumerate(strategies):
+            for fmt in formats:
+                ydl_opts = {
+                    "format": fmt,
+                    "outtmpl": os.path.join(staging_dir, "%(title).80s.%(ext)s"),
+                    "progress_hooks": [progress.hook],
+                    "quiet": True,
+                    "no_warnings": True,
+                    "noplaylist": True,
+                    "socket_timeout": 30,
+                    "retries": 5,
+                    "fragment_retries": 5,
+                    "extractor_retries": 3,
+                    "file_access_retries": 3,
+                    "geo_bypass": True,
+                    "restrictfilenames": True,
+                    "windowsfilenames": True,
+                    "overwrites": True,
+                    "cachedir": cache_dir,
+                }
+                if ffmpeg_available:
+                    ydl_opts["merge_output_format"] = "mp4"
+                if extractor_args:
+                    ydl_opts["extractor_args"] = extractor_args
+                if strat_idx > 0 and last_error and "ssl" in str(last_error).lower():
+                    ydl_opts["nocheckcertificate"] = True
 
-        for fmt_idx, fmt in enumerate(fallback_formats):
-            if fmt is None:
-                continue
-            try:
-                ydl_opts['format'] = fmt
-                logger.log(f"Attempt {fmt_idx + 1}: Trying format '{fmt}'")
-
-                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                    logger.log("Calling extract_info with download=True...")
-                    info = ydl.extract_info(url, download=True)
-                    if info:
-                        logger.log(f"Success with format: {fmt}")
+                logger.log(f"Trying strategy #{strat_idx + 1}, format '{fmt}'")
+                try:
+                    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                        info = ydl.extract_info(norm_url, download=True) or {}
+                    candidate = _resolve_downloaded_file(info, staging_dir, progress.actual_filename)
+                    if candidate:
+                        actual_file = candidate
                         break
-            except Exception as extract_err:
-                last_error = extract_err
-                error_str = str(extract_err).lower()
-                logger.warning(f"Format '{fmt}' failed: {extract_err}")
-
-                # If it's a format availability issue, try next format
-                if 'requested format' in error_str or 'format' in error_str or 'not available' in error_str:
-                    logger.log("Format not available, trying fallback...")
+                    last_error = RuntimeError("Download finished but no output file was produced")
+                except Exception as extract_err:
+                    last_error = extract_err
+                    logger.warning(f"Attempt failed: {extract_err}")
                     continue
-                # For other errors, also try fallback but log the traceback
-                logger.error(f"Traceback: {traceback.format_exc()}")
-                continue
-
-        if info is None:
-            logger.error(f"All format attempts failed. Last error: {last_error}")
-            return json.dumps({
-                'success': False,
-                'error': f"Download failed after trying all formats: {last_error}",
-                'logs': logger.get_logs()
-            })
-
-        # Log all info keys
-        logger.log(f"Info keys: {list(info.keys())[:20]}...")  # First 20 keys
-
-        title = info.get('title', 'Unknown')
-        logger.log(f"Title: {title}")
-
-        # Log important info fields
-        for key in ['id', 'ext', 'format', 'format_id', 'requested_downloads', '_filename', 'filepath']:
-            if key in info:
-                val = info[key]
-                if isinstance(val, str) and len(val) > 100:
-                    val = val[:100] + "..."
-                logger.log(f"info[{key}]: {val}")
-
-        # Check requested_downloads for actual file path
-        if 'requested_downloads' in info:
-            logger.log(f"requested_downloads count: {len(info['requested_downloads'])}")
-            for i, dl in enumerate(info['requested_downloads']):
-                logger.log(f"Download #{i}: {dl.get('filepath', dl.get('filename', 'N/A'))}")
-                if 'filepath' in dl:
-                    filepath = dl['filepath']
-                    logger.log(f"  Filepath: {filepath}")
-                    logger.log(f"  Exists: {os.path.exists(filepath)}")
-                    if os.path.exists(filepath):
-                        logger.log(f"  Size: {os.path.getsize(filepath)} bytes")
-
-        # Prepare filename using a fresh ydl instance
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            prepared_filename = ydl.prepare_filename(info)
-        logger.log(f"Prepared filename: {prepared_filename}")
-        logger.log(f"Prepared exists: {os.path.exists(prepared_filename)}")
-
-        # Also check hook captured filename
-        if progress.actual_filename:
-            logger.log(f"Hook filename: {progress.actual_filename}")
-            logger.log(f"Hook file exists: {os.path.exists(progress.actual_filename)}")
-
-        logger.log(f"Total hook calls: {progress.hook_call_count}")
-
-        # Search for the file
-        actual_file = None
-
-        # Check prepared filename and .mp4 variant
-        candidates = [prepared_filename]
-        base, ext = os.path.splitext(prepared_filename)
-        if ext != '.mp4':
-            candidates.append(base + '.mp4')
-
-        # Add hook filename if different
-        if progress.actual_filename and progress.actual_filename not in candidates:
-            candidates.append(progress.actual_filename)
-
-        for candidate in candidates:
-            logger.log(f"Checking candidate: {candidate}")
-            if os.path.exists(candidate):
-                actual_file = candidate
-                logger.log(f"FOUND: {candidate}")
+            if actual_file:
                 break
 
-        # Search output directory
         if not actual_file:
-            logger.log(f"Listing {abs_output_dir}:")
-            try:
-                contents = os.listdir(abs_output_dir)
-                logger.log(f"Contents ({len(contents)} items): {contents}")
-                for f in contents:
-                    if f.endswith(('.mp4', '.mkv', '.webm', '.m4a')):
-                        full = os.path.join(abs_output_dir, f)
-                        logger.log(f"Video file found: {full}")
-                        actual_file = full
-                        break
-            except Exception as e:
-                logger.error(f"List dir error: {e}")
-
-        # Check CWD
-        if not actual_file:
-            cwd = os.getcwd()
-            logger.log(f"Checking CWD: {cwd}")
-            try:
-                contents = os.listdir(cwd)
-                videos = [f for f in contents if f.endswith(('.mp4', '.mkv', '.webm'))]
-                logger.log(f"Videos in CWD: {videos}")
-                for f in videos:
-                    full = os.path.join(cwd, f)
-                    dest = os.path.join(abs_output_dir, f)
-                    logger.log(f"Moving {full} -> {dest}")
-                    shutil.move(full, dest)
-                    actual_file = dest
-                    break
-            except Exception as e:
-                logger.error(f"CWD check error: {e}")
-
-        # Final result
-        if actual_file and os.path.exists(actual_file):
-            size = os.path.getsize(actual_file)
-            logger.log(f"========== SUCCESS ==========")
-            logger.log(f"File: {actual_file}")
-            logger.log(f"Size: {size / 1024 / 1024:.2f} MB")
-
+            friendly = classify_error(last_error)
+            logger.error(f"All attempts failed: {friendly}")
             return json.dumps({
-                'success': True,
-                'filename': actual_file,
-                'title': title,
-                'platform': platform,
-                'file_size': size,
-                'logs': logger.get_logs()
+                "success": False,
+                "error": friendly,
+                "yt_dlp_version": ytdlp_version,
+                "yt_dlp_updated": bool(update_info.get("updated")),
+                "logs": logger.get_logs(),
             })
-        else:
-            logger.error("========== FILE NOT FOUND ==========")
-            return json.dumps({
-                'success': False,
-                'error': "Download completed but file not found",
-                'logs': logger.get_logs()
-            })
+
+        final_path = _move_to_output_dir(actual_file, abs_output_dir)
+        size = os.path.getsize(final_path)
+        title = (info or {}).get("title", "Unknown")
+
+        logger.log("========== SUCCESS ==========")
+        logger.log(f"File: {final_path} ({size / 1024 / 1024:.2f} MB)")
+
+        return json.dumps({
+            "success": True,
+            "filename": final_path,
+            "title": title,
+            "platform": platform,
+            "file_size": size,
+            "yt_dlp_version": ytdlp_version,
+            "yt_dlp_updated": bool(update_info.get("updated")),
+            "logs": logger.get_logs(),
+        })
 
     except Exception as e:
         logger.error(f"Exception: {e}")
         logger.error(f"Traceback: {traceback.format_exc()}")
         return json.dumps({
-            'success': False,
-            'error': str(e),
-            'logs': logger.get_logs()
+            "success": False,
+            "error": classify_error(e),
+            "logs": logger.get_logs(),
         })
+    finally:
+        if staging_dir and os.path.isdir(staging_dir):
+            shutil.rmtree(staging_dir, ignore_errors=True)
 
 
 def validate_url(url):
-    """Check if URL is a valid Instagram or YouTube URL"""
+    """Check if URL is a valid HTTP(S) URL supported by Zingy."""
     platform = detect_platform(url)
-    if platform == 'unknown':
+    if platform == "unknown":
         return json.dumps({
-            'valid': False,
-            'error': 'URL must be from Instagram or YouTube'
+            "valid": False,
+            "error": "Please enter a valid http:// or https:// URL",
         })
     return json.dumps({
-        'valid': True,
-        'platform': platform
+        "valid": True,
+        "platform": platform,
     })

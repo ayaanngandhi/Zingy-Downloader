@@ -1,0 +1,18 @@
+# Exclude Android build files and local-only artifacts from Vercel deployments
+app/
+gradle/
+gradlew
+gradlew.bat
+build.gradle.kts
+settings.gradle.kts
+gradle.properties
+build_apk.sh
+install_dependencies.sh
+*.apk
+*.keystore
+docs/
+webapp/venv/
+webapp/visit_logs.json
+tests/
+__pycache__/
+*.pyc

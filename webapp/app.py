@@ -1,45 +1,115 @@
 """
-Zingy Web App - Flask server with yt-dlp backend
-Runs on port 4321
-Streams directly to browser — no files stored on disk.
+Zingy Web App - Serverless-ready Flask backend with robust yt-dlp engine.
+
+Works both:
+- Serverlessly on Vercel (stateless /api/formats, /api/download, /api/stream;
+  no background threads, no writes outside /tmp).
+- Locally as a standalone Flask server on PORT (default 4321) with full
+  backwards-compatible async polling (/api/progress/<id>, /api/file/<id>).
 """
-import io
-import os
+
+import base64
+import hashlib
+import hmac
 import json
-import time
-import uuid
+import os
 import shutil
+import sys
 import tempfile
 import threading
-from datetime import datetime
-from flask import Flask, render_template, request, jsonify, Response, send_file, g
-from flask_cors import CORS
-import yt_dlp
+import time
+import urllib.request
+import uuid
+from datetime import datetime, timezone
 
-app = Flask(__name__)
+# Ensure sibling modules (engine.py, ytdlp_updater.py) are importable whether
+# launched via `python webapp/app.py` or imported by Vercel's `api/index.py`.
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+if BASE_DIR not in sys.path:
+    sys.path.insert(0, BASE_DIR)
+
+from flask import Flask, Response, jsonify, render_template, request, stream_with_context
+from flask_cors import CORS
+
+import engine
+from ytdlp_updater import ensure_latest_ytdlp, get_installed_version
+
+IS_SERVERLESS = bool(
+    os.environ.get("VERCEL")
+    or os.environ.get("AWS_LAMBDA_FUNCTION_NAME")
+    or os.environ.get("ZINGY_SERVERLESS")
+)
+
+# Vercel Python serverless functions enforce a 4.5 MB response payload limit.
+# Above this threshold on serverless, we hand the browser the resolved direct
+# CDN URL so large videos download cleanly without hitting HTTP 413.
+SERVERLESS_PROXY_MAX_BYTES = int(
+    os.environ.get("ZINGY_SERVERLESS_PROXY_MAX_BYTES", str(4 * 1024 * 1024))
+)
+
+TOKEN_TTL_SECONDS = 600
+TOKEN_SECRET = (
+    os.environ.get("ZINGY_TOKEN_SECRET")
+    or os.environ.get("VERCEL_URL")
+    or "zingy-stateless-stream-secret"
+).encode("utf-8")
+
+app = Flask(
+    __name__,
+    template_folder=os.path.join(BASE_DIR, "templates"),
+    static_folder=os.path.join(BASE_DIR, "static"),
+)
 CORS(app)
 
-# Visit tracking
-VISIT_LOG = os.path.join(os.path.dirname(__file__), "visit_logs.json")
+# Visit tracking — use /tmp on read-only serverless filesystems
+VISIT_LOG = (
+    os.path.join(tempfile.gettempdir(), "zingy_visit_logs.json")
+    if IS_SERVERLESS
+    else os.path.join(BASE_DIR, "visit_logs.json")
+)
 
-# Track downloads in progress (in-memory only)
+# Stateful in-memory tracking (used only in non-serverless local mode)
 downloads = {}
 downloads_lock = threading.Lock()
-
-# Abandoned-download cleanup. A download whose file is never collected by a
-# client is deleted after this many seconds so temp files cannot fill the disk.
 DOWNLOAD_TTL_SECONDS = 900
-TEMP_PREFIX = "zingy_dl_"
+TEMP_PREFIX = engine.TEMP_PREFIX
+
+
+def _sign_token(payload_dict):
+    """Create a compact URL-safe HMAC-signed stateless token."""
+    raw = json.dumps(payload_dict, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    body = base64.urlsafe_b64encode(raw).decode("ascii")
+    sig = hmac.new(TOKEN_SECRET, body.encode("ascii"), hashlib.sha256).hexdigest()[:32]
+    return f"{body}.{sig}"
+
+
+def _verify_token(token):
+    """Verify and decode a stateless stream token. Returns dict or None."""
+    if not token or "." not in token:
+        return None
+    try:
+        body, sig = token.rsplit(".", 1)
+        expected = hmac.new(TOKEN_SECRET, body.encode("ascii"), hashlib.sha256).hexdigest()[:32]
+        if not hmac.compare_digest(sig, expected):
+            return None
+        payload = json.loads(base64.urlsafe_b64decode(body.encode("ascii")).decode("utf-8"))
+        if payload.get("exp", 0) < time.time():
+            return None
+        return payload
+    except Exception:
+        return None
 
 
 def log_visit():
-    """Log every request to visit_logs.json with real IP."""
+    """Log requests best-effort; never fail a request on read-only filesystems."""
+    if request.path in ("/api/health", "/favicon.ico"):
+        return
     ip = request.headers.get("X-Forwarded-For", request.remote_addr)
     if ip and "," in ip:
         ip = ip.split(",")[0].strip()
 
     visit = {
-        "timestamp": datetime.utcnow().isoformat() + "Z",
+        "timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
         "ip_address": ip or "unknown",
         "user_agent": request.headers.get("User-Agent", ""),
         "path": request.path,
@@ -48,22 +118,22 @@ def log_visit():
         "host": request.headers.get("Host", ""),
     }
 
-    visits = []
-    if os.path.exists(VISIT_LOG):
-        try:
-            with open(VISIT_LOG, "r") as f:
+    try:
+        visits = []
+        if os.path.exists(VISIT_LOG):
+            with open(VISIT_LOG, "r", encoding="utf-8") as f:
                 content = f.read().strip()
                 if content:
                     visits = json.loads(content)
-        except (json.JSONDecodeError, Exception):
-            visits = []
-
-    visits.append(visit)
-    if len(visits) > 10000:
-        visits = visits[-10000:]
-
-    with open(VISIT_LOG, "w") as f:
-        json.dump(visits, f, indent=2, ensure_ascii=False)
+        visits.append(visit)
+        if len(visits) > 10000:
+            visits = visits[-10000:]
+        with open(VISIT_LOG, "w", encoding="utf-8") as f:
+            json.dump(visits, f, indent=2, ensure_ascii=False)
+    except OSError:
+        pass
+    except Exception:
+        pass
 
 
 @app.before_request
@@ -72,279 +142,101 @@ def before_request():
 
 
 class DownloadProgress:
-    """Track download progress — writes to temp file, streams on completion"""
+    """Track download progress for local stateful Flask mode."""
+
     def __init__(self, download_id):
         self.download_id = download_id
         self.progress = 0
         self.status = "starting"
         self.filename = ""
+        self.mime_type = "video/mp4"
         self.error = None
         self.speed = ""
         self.eta = ""
         self.title = ""
         self.created_at = time.time()
-        self._tmpfile = None
         self._filepath = None
         self._workdir = None
 
     def hook(self, d):
-        status = d.get('status', 'unknown')
-
-        if status == 'downloading':
+        status = d.get("status", "unknown")
+        if status == "downloading":
             self.status = "downloading"
-            total = d.get('total_bytes') or d.get('total_bytes_estimate', 0)
-            downloaded = d.get('downloaded_bytes', 0)
+            total = d.get("total_bytes") or d.get("total_bytes_estimate", 0)
+            downloaded = d.get("downloaded_bytes", 0)
             if total > 0:
                 self.progress = int((downloaded / total) * 100)
-            speed = d.get('speed', 0)
+            speed = d.get("speed", 0)
             if speed:
                 self.speed = f"{speed / 1024 / 1024:.1f} MB/s"
-            eta = d.get('eta', 0)
+            eta = d.get("eta", 0)
             if eta:
-                self.eta = f"{eta}s"
-
-        elif status == 'finished':
+                self.eta = f"{int(eta)}s"
+        elif status == "finished":
             self.status = "processing"
             self.progress = 100
-
-        elif status == 'error':
+        elif status == "error":
             self.status = "error"
-            self.error = str(d.get('error', 'Unknown error'))
+            self.error = str(d.get("error", "Unknown error"))
 
     def to_dict(self):
         return {
-            'id': self.download_id,
-            'progress': self.progress,
-            'status': self.status,
-            'filename': os.path.basename(self.filename) if self.filename else '',
-            'error': self.error,
-            'speed': self.speed,
-            'eta': self.eta,
-            'title': self.title
+            "id": self.download_id,
+            "progress": self.progress,
+            "status": self.status,
+            "filename": os.path.basename(self.filename) if self.filename else "",
+            "error": self.error,
+            "speed": self.speed,
+            "eta": self.eta,
+            "title": self.title,
         }
-
-
-# Supported platforms (displayed on frontend)
-SUPPORTED_PLATFORMS = [
-    {"name": "YouTube", "icon": "▶️", "domain": "youtube.com"},
-    {"name": "Instagram", "icon": "📷", "domain": "instagram.com"},
-    {"name": "TikTok", "icon": "🎵", "domain": "tiktok.com"},
-    {"name": "Twitter/X", "icon": "🐦", "domain": "x.com"},
-    {"name": "Facebook", "icon": "📘", "domain": "facebook.com"},
-    {"name": "Reddit", "icon": "🤖", "domain": "reddit.com"},
-    {"name": "Twitch", "icon": "🎮", "domain": "twitch.tv"},
-    {"name": "Vimeo", "icon": "🎬", "domain": "vimeo.com"},
-    {"name": "SoundCloud", "icon": "🎧", "domain": "soundcloud.com"},
-    {"name": "Spotify", "icon": "🟢", "domain": "spotify.com"},
-    {"name": "Bilibili", "icon": "📺", "domain": "bilibili.com"},
-    {"name": "Dailymotion", "icon": "🎥", "domain": "dailymotion.com"},
-    {"name": "Pinterest", "icon": "📌", "domain": "pinterest.com"},
-    {"name": "Snapchat", "icon": "👻", "domain": "snapchat.com"},
-    {"name": "Threads", "icon": "🧵", "domain": "threads.net"},
-]
-
-
-def detect_platform(url):
-    url_lower = url.lower()
-    if 'instagram.com' in url_lower or 'instagr.am' in url_lower:
-        return 'instagram'
-    elif 'youtube.com' in url_lower or 'youtu.be' in url_lower:
-        return 'youtube'
-    elif 'tiktok.com' in url_lower:
-        return 'tiktok'
-    elif 'twitter.com' in url_lower or 'x.com' in url_lower:
-        return 'twitter'
-    elif 'facebook.com' in url_lower or 'fb.com' in url_lower:
-        return 'facebook'
-    elif 'reddit.com' in url_lower:
-        return 'reddit'
-    elif 'twitch.tv' in url_lower:
-        return 'twitch'
-    elif 'vimeo.com' in url_lower:
-        return 'vimeo'
-    elif 'soundcloud.com' in url_lower:
-        return 'soundcloud'
-    elif 'spotify.com' in url_lower:
-        return 'spotify'
-    elif 'bilibili.com' in url_lower:
-        return 'bilibili'
-    elif 'dailymotion.com' in url_lower:
-        return 'dailymotion'
-    elif 'pinterest.com' in url_lower or 'pin.it' in url_lower:
-        return 'pinterest'
-    elif 'snapchat.com' in url_lower:
-        return 'snapchat'
-    elif 'threads.net' in url_lower:
-        return 'threads'
-    else:
-        return 'unknown'
-
-
-def get_available_formats(url):
-    try:
-        ydl_opts = {'quiet': True, 'no_warnings': True}
-        if detect_platform(url) == 'youtube':
-            ydl_opts['extractor_args'] = {'youtube': {'player_client': ['android', 'web']}}
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(url, download=False)
-            formats = []
-            seen = set()
-
-            if 'formats' in info:
-                for f in info['formats']:
-                    format_id = f.get('format_id', '')
-                    ext = f.get('ext', 'unknown')
-                    resolution = f.get('resolution', 'audio only')
-                    height = f.get('height', 0)
-                    vcodec = f.get('vcodec', 'none')
-                    acodec = f.get('acodec', 'none')
-
-                    if vcodec == 'none' and acodec == 'none':
-                        continue
-
-                    if vcodec != 'none' and acodec != 'none':
-                        label = f"{resolution} ({ext}) - Video+Audio"
-                    elif vcodec != 'none':
-                        label = f"{resolution} ({ext}) - Video only"
-                    else:
-                        label = f"Audio ({ext})"
-
-                    key = f"{height}_{ext}_{vcodec != 'none'}_{acodec != 'none'}"
-                    if key not in seen:
-                        seen.add(key)
-                        formats.append({
-                            'id': format_id,
-                            'label': label,
-                            'ext': ext,
-                            'height': height or 0,
-                            'has_video': vcodec != 'none',
-                            'has_audio': acodec != 'none'
-                        })
-
-            formats.sort(key=lambda x: (x['has_video'], x['height']), reverse=True)
-
-            presets = [
-                {'id': 'best', 'label': 'Best Quality (Auto)', 'ext': 'mp4', 'height': 9999, 'has_video': True, 'has_audio': True},
-                {'id': 'best[ext=mp4]', 'label': 'Best MP4', 'ext': 'mp4', 'height': 9998, 'has_video': True, 'has_audio': True},
-                {'id': 'bestaudio', 'label': 'Audio Only (Best)', 'ext': 'm4a', 'height': 0, 'has_video': False, 'has_audio': True},
-            ]
-
-            return {
-                'success': True,
-                'title': info.get('title', 'Unknown'),
-                'thumbnail': info.get('thumbnail', ''),
-                'duration': info.get('duration', 0),
-                'formats': presets + formats[:20]
-            }
-
-    except Exception as e:
-        return {'success': False, 'error': str(e)}
-
-
-def download_video_task(download_id, url, format_id):
-    """Background task - downloads to a unique temp directory, NOT permanent storage.
-
-    yt-dlp refuses to download when the destination path already exists ("has
-    already been downloaded"). We therefore give it an empty directory and let
-    yt-dlp choose the filename inside it, then pick up whatever it produced.
-    """
-    progress = downloads.get(download_id)
-    if not progress:
-        return
-
-    workdir = None
-    try:
-        platform = detect_platform(url)
-
-        workdir = tempfile.mkdtemp(prefix=TEMP_PREFIX)
-        progress._workdir = workdir
-
-        ydl_opts = {
-            'format': format_id or 'best[ext=mp4]/best',
-            'outtmpl': os.path.join(workdir, '%(title).80s.%(ext)s'),
-            'progress_hooks': [progress.hook],
-            'quiet': True,
-            'no_warnings': True,
-            'noplaylist': True,
-            'merge_output_format': 'mp4',
-            'socket_timeout': 30,
-            'retries': 3,
-            'restrictfilenames': True,
-        }
-
-        if platform == 'youtube':
-            format_options = [
-                'best[ext=mp4][acodec!=none][vcodec!=none]',
-                'bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]',
-                '22', '18',
-                'best[vcodec!=none][acodec!=none]',
-                'best',
-            ]
-            if format_id in ['best', 'best[ext=mp4]', None]:
-                ydl_opts['format'] = '/'.join(format_options)
-            ydl_opts['extractor_args'] = {'youtube': {'player_client': ['android', 'web']}}
-        elif platform == 'instagram':
-            ydl_opts['extractor_args'] = {'instagram': {'skip': ['dash']}}
-
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(url, download=True) or {}
-            progress.title = info.get('title', 'Unknown')
-
-            filepath = _downloaded_filepath(info, workdir)
-            if not filepath:
-                raise RuntimeError("Download finished but no output file was produced")
-
-            progress._filepath = filepath
-            progress.filename = filepath
-            progress.status = "completed"
-
-    except Exception as e:
-        progress.status = "error"
-        progress.error = str(e)
-        _remove_workdir(progress)
-
-
-def _downloaded_filepath(info, workdir):
-    """Resolve the real file yt-dlp wrote inside workdir (handles merges)."""
-    candidates = []
-    for entry in info.get('requested_downloads') or []:
-        fp = entry.get('filepath')
-        if fp:
-            candidates.append(fp)
-    if info.get('filepath'):
-        candidates.append(info['filepath'])
-    try:
-        candidates.extend(
-            os.path.join(workdir, name)
-            for name in os.listdir(workdir)
-            if os.path.isfile(os.path.join(workdir, name))
-        )
-    except OSError:
-        pass
-
-    existing = [p for p in candidates if p and os.path.exists(p)]
-    if not existing:
-        return None
-    best = max(existing, key=os.path.getsize)
-    return best if os.path.getsize(best) > 0 else None
 
 
 def _remove_workdir(progress):
-    """Delete the download directory and everything in it."""
-    workdir = getattr(progress, '_workdir', None)
+    workdir = getattr(progress, "_workdir", None)
     if workdir and os.path.isdir(workdir):
         shutil.rmtree(workdir, ignore_errors=True)
     progress._workdir = None
     progress._filepath = None
 
 
+def download_video_task(download_id, url, format_id):
+    """Background task for local stateful mode."""
+    progress = downloads.get(download_id)
+    if not progress:
+        return
+
+    workdir = tempfile.mkdtemp(prefix=TEMP_PREFIX)
+    progress._workdir = workdir
+    progress.status = "checking"
+
+    result = engine.download_to_workdir(
+        url=url,
+        format_id=format_id,
+        workdir=workdir,
+        progress_hook=progress.hook,
+    )
+
+    if result.get("success"):
+        progress._filepath = result["filepath"]
+        progress.filename = result["filename"]
+        progress.mime_type = result.get("mime_type", "video/mp4")
+        progress.title = result.get("title", "Unknown")
+        progress.progress = 100
+        progress.status = "completed"
+    else:
+        progress.status = "error"
+        progress.error = result.get("error", "Download failed")
+        _remove_workdir(progress)
+
+
 def _sweep_downloads(now=None):
-    """Drop finished/errored downloads that no client collected within the TTL."""
     now = now if now is not None else time.time()
     with downloads_lock:
         expired = [
-            did for did, p in downloads.items()
-            if p.status in ('completed', 'error', 'starting')
+            did
+            for did, p in downloads.items()
+            if p.status in ("completed", "error", "starting", "checking")
             and now - p.created_at > DOWNLOAD_TTL_SECONDS
         ]
         victims = [downloads.pop(did) for did in expired]
@@ -353,7 +245,6 @@ def _sweep_downloads(now=None):
 
 
 def _sweep_orphan_dirs():
-    """Remove leftover download directories from a previous process run."""
     tmp = tempfile.gettempdir()
     cutoff = time.time() - DOWNLOAD_TTL_SECONDS
     try:
@@ -382,132 +273,319 @@ def _download_sweeper():
             pass
 
 
-threading.Thread(target=_download_sweeper, daemon=True).start()
+# Only run background cleanup thread in long-lived local server mode.
+if not IS_SERVERLESS:
+    threading.Thread(target=_download_sweeper, daemon=True).start()
 
 
-@app.route('/')
+@app.route("/")
 def index():
-    return render_template('index.html')
+    return render_template("index.html")
 
 
-@app.route('/terms')
+@app.route("/terms")
 def terms():
-    return render_template('terms.html')
+    return render_template("terms.html")
 
 
-@app.route('/privacy')
+@app.route("/privacy")
 def privacy():
-    return render_template('privacy.html')
+    return render_template("privacy.html")
 
 
-@app.route('/api/formats', methods=['POST'])
+@app.route("/api/health")
+def api_health():
+    return jsonify({
+        "status": "ok",
+        "serverless": IS_SERVERLESS,
+        "yt_dlp_version": get_installed_version(),
+        "ffmpeg": engine.has_ffmpeg(),
+    })
+
+
+@app.route("/api/ytdlp/check", methods=["POST", "GET"])
+def api_ytdlp_check():
+    """Explicitly check and update yt-dlp to the latest PyPI release."""
+    info = ensure_latest_ytdlp()
+    return jsonify({"success": True, **info})
+
+
+@app.route("/api/formats", methods=["POST"])
 def api_formats():
-    data = request.get_json()
-    url = data.get('url', '').strip()
-    if not url:
-        return jsonify({'success': False, 'error': 'URL is required'})
-    platform = detect_platform(url)
-    if platform == 'unknown':
-        return jsonify({'success': False, 'error': 'Unsupported platform. Try a YouTube, Instagram, TikTok, Twitter/X, Facebook, Reddit, Twitch, Vimeo, SoundCloud, or other major platform URL.'})
-    result = get_available_formats(url)
-    result['platform'] = platform
+    data = request.get_json(silent=True) or {}
+    url = (data.get("url") or "").strip()
+    normalized_url, err = engine.normalize_and_validate_url(url)
+    if err:
+        return jsonify({"success": False, "error": err}), 400
+
+    result = engine.get_available_formats(normalized_url, check_update=True)
     return jsonify(result)
 
 
-@app.route('/api/download', methods=['POST'])
+@app.route("/api/download", methods=["POST"])
 def api_download():
-    """Start a download to temp file. Returns download_id for progress polling."""
-    data = request.get_json()
-    url = data.get('url', '').strip()
-    format_id = data.get('format', 'best')
+    """Start a download.
 
-    if not url:
-        return jsonify({'success': False, 'error': 'URL is required'})
+    - In serverless mode (Vercel) or when `stateless: true` is passed:
+      Checks/updates yt-dlp, resolves the media stream statelessly, and returns
+      a signed `/api/stream?token=...` URL (plus `direct_url` when the file
+      exceeds Vercel's 4.5 MB proxy payload limit).
+    - In local server mode:
+      Starts an async download task and returns `download_id` for polling.
+    """
+    data = request.get_json(silent=True) or {}
+    url = (data.get("url") or "").strip()
+    format_id = (data.get("format") or "best").strip()
+    prefer_stateless = IS_SERVERLESS or bool(data.get("stateless"))
 
-    platform = detect_platform(url)
-    if platform == 'unknown':
-        return jsonify({'success': False, 'error': 'Unsupported platform'})
+    normalized_url, err = engine.normalize_and_validate_url(url)
+    if err:
+        return jsonify({"success": False, "error": err}), 400
 
+    if prefer_stateless:
+        resolved = engine.resolve_download_stream(normalized_url, format_id)
+        if not resolved.get("success"):
+            return jsonify(resolved), 400
+
+        token = _sign_token({
+            "url": normalized_url,
+            "format": format_id,
+            "filename": resolved["filename"],
+            "mime_type": resolved["mime_type"],
+            "exp": int(time.time()) + TOKEN_TTL_SECONDS,
+        })
+        stream_url = f"/api/stream?token={token}"
+        direct_url = resolved.get("direct_url")
+        filesize = resolved.get("filesize") or 0
+        is_manifest = resolved.get("is_manifest", False)
+
+        # On Vercel, proxy files <= 4 MB through /api/stream; for larger files
+        # with a direct CDN URL, use direct browser download to avoid 413.
+        if (
+            IS_SERVERLESS
+            and direct_url
+            and not is_manifest
+            and (filesize == 0 or filesize > SERVERLESS_PROXY_MAX_BYTES)
+        ):
+            mode = "direct"
+        else:
+            mode = "stream"
+
+        return jsonify({
+            "success": True,
+            "mode": mode,
+            "stream_url": stream_url,
+            "direct_url": direct_url,
+            "filename": resolved["filename"],
+            "mime_type": resolved["mime_type"],
+            "filesize": filesize,
+            "title": resolved["title"],
+            "yt_dlp_version": resolved.get("yt_dlp_version"),
+            "yt_dlp_updated": resolved.get("yt_dlp_updated", False),
+        })
+
+    # Local long-lived Flask mode (backwards-compatible async polling)
     download_id = str(uuid.uuid4())[:8]
     progress = DownloadProgress(download_id)
 
     with downloads_lock:
         downloads[download_id] = progress
 
-    thread = threading.Thread(target=download_video_task, args=(download_id, url, format_id))
-    thread.daemon = True
+    thread = threading.Thread(
+        target=download_video_task, args=(download_id, normalized_url, format_id), daemon=True
+    )
     thread.start()
 
     return jsonify({
-        'success': True,
-        'download_id': download_id,
-        'message': 'Download started'
+        "success": True,
+        "mode": "async",
+        "download_id": download_id,
+        "message": "Download started",
     })
 
 
-@app.route('/api/progress/<download_id>')
-def api_progress(download_id):
-    """Get download progress"""
-    progress = downloads.get(download_id)
-    if not progress:
-        return jsonify({'success': False, 'error': 'Download not found'})
-    return jsonify({'success': True, **progress.to_dict()})
+@app.route("/api/stream")
+def api_stream():
+    """Stateless streaming endpoint for serverless deployments (Vercel-ready).
 
+    Verifies the signed token, checks/updates yt-dlp, and streams the media
+    directly to the client without persisting any state across requests.
+    """
+    token = request.args.get("token", "")
+    payload = _verify_token(token)
+    if not payload:
+        return jsonify({"success": False, "error": "Invalid or expired download link."}), 403
 
-@app.route('/api/file/<download_id>')
-def api_file(download_id):
-    """Stream the completed download to client, then delete the temp file."""
-    progress = downloads.get(download_id)
-    if not progress:
-        return jsonify({'success': False, 'error': 'Download not found'}), 404
+    url = payload["url"]
+    format_id = payload.get("format", "best")
 
-    if progress.status != 'completed':
-        return jsonify({'success': False, 'error': 'Download not complete yet'}), 400
+    resolved = engine.resolve_download_stream(url, format_id)
+    if not resolved.get("success"):
+        return jsonify(resolved), 400
 
-    filepath = progress._filepath
-    if not filepath or not os.path.exists(filepath):
-        return jsonify({'success': False, 'error': 'File no longer available'}), 404
+    filename = resolved["filename"]
+    mime_type = resolved["mime_type"]
+    direct_url = resolved.get("direct_url")
+    is_manifest = resolved.get("is_manifest", False)
 
-    safe_title = progress.title or 'video'
-    safe_title = "".join(c for c in safe_title if c.isalnum() or c in ' ._-').strip()[:80]
-    download_name = f"{safe_title}.mp4"
+    # Fast path: stream directly from upstream CDN without touching /tmp
+    if direct_url and not is_manifest:
+        req_headers = dict(resolved.get("http_headers") or {})
+        req_headers.setdefault("User-Agent", "Mozilla/5.0")
+        upstream_req = urllib.request.Request(direct_url, headers=req_headers)
+        try:
+            upstream = urllib.request.urlopen(upstream_req, timeout=30)
+        except Exception as exc:
+            return jsonify({"success": False, "error": engine.classify_error(exc)}), 502
 
-    def stream_and_cleanup():
-        with open(filepath, 'rb') as f:
-            while True:
-                chunk = f.read(8192)
-                if not chunk:
-                    break
-                yield chunk
-        _remove_workdir(progress)
-        with downloads_lock:
-            downloads.pop(download_id, None)
+        content_length = upstream.headers.get("Content-Length")
+
+        def generate_upstream():
+            try:
+                while True:
+                    chunk = upstream.read(65536)
+                    if not chunk:
+                        break
+                    yield chunk
+            finally:
+                try:
+                    upstream.close()
+                except Exception:
+                    pass
+
+        headers = {
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "X-Accel-Buffering": "no",
+            "Cache-Control": "no-store",
+        }
+        if content_length:
+            headers["Content-Length"] = content_length
+
+        return Response(
+            stream_with_context(generate_upstream()),
+            mimetype=mime_type,
+            headers=headers,
+        )
+
+    # Fallback path: download to /tmp within this single invocation, stream, and clean up
+    result = engine.download_to_workdir(url=url, format_id=format_id)
+    if not result.get("success"):
+        return jsonify(result), 400
+
+    filepath = result["filepath"]
+    workdir = result["workdir"]
+    filename = result["filename"]
+    mime_type = result["mime_type"]
+    file_size = os.path.getsize(filepath)
+
+    def generate_file():
+        try:
+            with open(filepath, "rb") as f:
+                while True:
+                    chunk = f.read(65536)
+                    if not chunk:
+                        break
+                    yield chunk
+        finally:
+            if workdir and os.path.isdir(workdir):
+                shutil.rmtree(workdir, ignore_errors=True)
 
     return Response(
-        stream_and_cleanup(),
-        mimetype='video/mp4',
+        stream_with_context(generate_file()),
+        mimetype=mime_type,
         headers={
-            'Content-Disposition': f'attachment; filename="{download_name}"',
-            'X-Accel-Buffering': 'no',
-        }
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Content-Length": str(file_size),
+            "X-Accel-Buffering": "no",
+            "Cache-Control": "no-store",
+        },
     )
 
 
-@app.route('/api/stats')
+@app.route("/api/progress/<download_id>")
+def api_progress(download_id):
+    """Get download progress (local stateful mode)."""
+    if IS_SERVERLESS:
+        return jsonify({
+            "success": False,
+            "error": "Progress polling is disabled in serverless mode; use stateless streaming.",
+        }), 400
+    progress = downloads.get(download_id)
+    if not progress:
+        return jsonify({"success": False, "error": "Download not found"}), 404
+    return jsonify({"success": True, **progress.to_dict()})
+
+
+@app.route("/api/file/<download_id>")
+def api_file(download_id):
+    """Stream the completed download to client, then delete the temp file (local mode)."""
+    if IS_SERVERLESS:
+        return jsonify({
+            "success": False,
+            "error": "Stateful file collection is disabled in serverless mode; use /api/stream.",
+        }), 400
+
+    progress = downloads.get(download_id)
+    if not progress:
+        return jsonify({"success": False, "error": "Download not found"}), 404
+
+    if progress.status != "completed":
+        return jsonify({"success": False, "error": "Download not complete yet"}), 400
+
+    filepath = progress._filepath
+    if not filepath or not os.path.exists(filepath):
+        return jsonify({"success": False, "error": "File no longer available"}), 404
+
+    download_name = progress.filename or engine.sanitize_filename(progress.title or "video", "mp4")
+    mime_type = progress.mime_type or "video/mp4"
+    file_size = os.path.getsize(filepath)
+
+    def stream_and_cleanup():
+        try:
+            with open(filepath, "rb") as f:
+                while True:
+                    chunk = f.read(65536)
+                    if not chunk:
+                        break
+                    yield chunk
+        finally:
+            _remove_workdir(progress)
+            with downloads_lock:
+                downloads.pop(download_id, None)
+
+    return Response(
+        stream_with_context(stream_and_cleanup()),
+        mimetype=mime_type,
+        headers={
+            "Content-Disposition": f'attachment; filename="{download_name}"',
+            "Content-Length": str(file_size),
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@app.route("/api/stats")
 def api_stats():
-    """Return visit stats."""
+    """Return visit stats and engine info."""
     visits = []
     if os.path.exists(VISIT_LOG):
         try:
-            with open(VISIT_LOG, "r") as f:
+            with open(VISIT_LOG, "r", encoding="utf-8") as f:
                 visits = json.load(f)
         except Exception:
             pass
-    return jsonify({'total_visits': len(visits), 'recent': visits[-20:]})
+    return jsonify({
+        "total_visits": len(visits),
+        "recent": visits[-20:],
+        "serverless": IS_SERVERLESS,
+        "yt_dlp_version": get_installed_version(),
+    })
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
+    port = int(os.environ.get("PORT", "4321"))
     print("Zingy Web App — streaming mode (no disk storage)")
-    print(f"Visit logs → {VISIT_LOG}")
-    print("Starting server on http://localhost:4321")
-    app.run(host='0.0.0.0', port=4321, debug=False, threaded=True)
+    print(f"Serverless mode: {IS_SERVERLESS}")
+    print(f"Visit logs -> {VISIT_LOG}")
+    print(f"Starting server on http://localhost:{port}")
+    app.run(host="0.0.0.0", port=port, debug=False, threaded=True)
